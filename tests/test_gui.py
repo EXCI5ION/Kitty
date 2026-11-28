@@ -172,11 +172,11 @@ def test_execute_validates_data_and_updates_summary(
     with path.open("w", encoding="utf-8", newline="") as stream:
         csv.writer(stream).writerows(
             [
-                ["Muestra", "A"],
-                ["C1", "0"],
-                ["C2", "1"],
-                ["T1", "2"],
-                ["T2", "3"],
+                ["Muestra", "A", "B"],
+                ["C1", "0", "10"],
+                ["C2", "1", "12"],
+                ["T1", "2", "14"],
+                ["T2", "3", "16"],
             ]
         )
     window = MainWindow()
@@ -190,6 +190,7 @@ def test_execute_validates_data_and_updates_summary(
         ("Control", "Control", "Tratado", "Tratado"),
     ):
         sample.class_name = class_name
+    window.direct_contrast = ("Control", "Tratado")
 
     window.execute_analysis()
 
@@ -198,9 +199,24 @@ def test_execute_validates_data_and_updates_summary(
     assert "Datos listos" in window.summary_label.text()
     assert "1 ceros" in window.summary_label.text()
     assert window.descriptive_result is not None
+    assert window.table_variable_combo.currentText() == "Todo"
+    assert window.table_variable_combo.count() == 3
+    assert window.descriptive_table.columnCount() == 5
+    assert window.descriptive_table.rowCount() == 4
+    assert window.descriptive_table.item(0, 0).text() == "A"
+    assert window.descriptive_table.item(0, 1).text() == "Control"
+    assert window.descriptive_table.item(0, 2).text() == "2"
+    assert window.descriptive_table.item(0, 3).text() == "0.50 ± 0.71"
+    window.table_variable_combo.setCurrentIndex(1)
     assert window.table_variable_combo.currentText() == "A"
-    assert window.descriptive_table.rowCount() == 2
+    assert window.descriptive_table.columnCount() == 4
     assert window.descriptive_table.item(0, 0).text() == "Control"
-    assert window.descriptive_table.item(0, 1).text() == "2"
-    assert window.descriptive_table.item(0, 2).text() == "0.500 ± 0.707"
+    assert window.fold_change_result is not None
+    assert window.welch_test_result is not None
+    assert window.foldchange_contrast_label.text() == (
+        "Welch bilateral · Tratado / Control"
+    )
+    assert window.foldchange_table.rowCount() == 2
+    assert window.foldchange_table.item(0, 1).text() == "5.000"
+    assert window.foldchange_table.item(0, 2).text() == "0.106"
     window.close()

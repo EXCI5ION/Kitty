@@ -39,14 +39,17 @@ from PySide6.QtWidgets import (
 
 from kitty import __version__
 from kitty.descriptive import DescriptiveResult, calculate_descriptive
+from kitty.fold_change import FoldChangeResult, calculate_fold_changes
 from kitty.import_dialog import MatrixSetupDialog
 from kitty.matrix_io import (
     MatrixImportError,
     load_matrix,
     prepare_matrix,
 )
+from kitty.number_format import format_mean_standard_deviation
 from kitty.project import ProjectState
 from kitty.validation import ValidationReport, validate_project
+from kitty.welch_test import WelchTestResult, calculate_welch_tests
 from kitty.widgets import EditableMetadataTable
 
 
@@ -89,12 +92,16 @@ class ContrastDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    ALL_VARIABLES = "__all_variables__"
+
     def __init__(self) -> None:
         super().__init__()
         self.settings = QSettings("Kitty", "Kitty")
         self.project: ProjectState | None = None
         self.validation_report: ValidationReport | None = None
         self.descriptive_result: DescriptiveResult | None = None
+        self.fold_change_result: FoldChangeResult | None = None
+        self.welch_test_result: WelchTestResult | None = None
         self.direct_contrast: tuple[str, str] | None = None
         self._loading = False
         self.undo_stack = QUndoStack(self)
@@ -203,7 +210,7 @@ class MainWindow(QMainWindow):
         summary_layout.addWidget(self.summary_label)
         self.results_tabs.addTab(summary_page, "Resumen")
         self.heatmap_page = self._placeholder_page("Sin heatmap")
-        self.foldchange_page = self._placeholder_page("Sin resultados")
+        self.foldchange_page = self._build_foldchange_page()
         self.boxplot_page = self._placeholder_page("Sin boxplots")
         self.tables_page = self._build_tables_page()
         self.results_tabs.addTab(self.heatmap_page, "Heatmap")
@@ -257,22 +264,45 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.tables_status_label, 1)
 
         self.descriptive_table = QTableWidget(0, 4)
-        self.descriptive_table.setHorizontalHeaderLabels(
-            ["Clase", "n", "Media ± DE", "Observación"]
-        )
         self.descriptive_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.descriptive_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.descriptive_table.setAlternatingRowColors(True)
         self.descriptive_table.verticalHeader().setVisible(False)
-        header = self.descriptive_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        self._configure_descriptive_columns(show_all=False)
         self.descriptive_table.hide()
         layout.addWidget(self.descriptive_table, 1)
 
         self._set_table_navigation_enabled(False)
+        return page
+
+    def _build_foldchange_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        self.foldchange_contrast_label = QLabel("Sin contraste")
+        self.foldchange_contrast_label.setObjectName("sectionTitle")
+        layout.addWidget(self.foldchange_contrast_label)
+
+        self.foldchange_status_label = QLabel("Sin resultados")
+        self.foldchange_status_label.setObjectName("placeholder")
+        self.foldchange_status_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.foldchange_status_label, 1)
+
+        self.foldchange_table = QTableWidget(0, 4)
+        self.foldchange_table.setHorizontalHeaderLabels(
+            ["Variable", "Fold change", "p-valor", "Observación"]
+        )
+        self.foldchange_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.foldchange_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.foldchange_table.setAlternatingRowColors(True)
+        self.foldchange_table.verticalHeader().setVisible(False)
+        header = self.foldchange_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.foldchange_table.hide()
+        layout.addWidget(self.foldchange_table, 1)
         return page
 
     def _build_menus(self) -> None:
@@ -482,6 +512,9 @@ class MainWindow(QMainWindow):
         if self.direct_contrast is not None and not set(self.direct_contrast) <= available:
             self.direct_contrast = None
             self.contrast_label.setText("Sin definir")
+            self.fold_change_result = None
+            self.welch_test_result = None
+            self._clear_foldchange_table()
         self._update_actions()
 
     def configure_contrast(self) -> None:
@@ -497,6 +530,10 @@ class MainWindow(QMainWindow):
         self.direct_contrast = dialog.result_pair()
         reference, comparison = self.direct_contrast
         self.contrast_label.setText(f"{comparison} / {reference}")
+        self.fold_change_result = None
+        self.welch_test_result = None
+        self._clear_foldchange_table("Ejecute para calcular el contraste")
+        self.foldchange_contrast_label.setText(f"{comparison} / {reference}")
         self._update_summary()
         self._update_actions()
 
@@ -509,9 +546,29 @@ class MainWindow(QMainWindow):
             if dataset is not None:
                 self.descriptive_result = calculate_descriptive(dataset)
                 self._populate_descriptive_table()
+                if self.direct_contrast is not None:
+                    reference, comparison = self.direct_contrast
+                    self.fold_change_result = calculate_fold_changes(
+                        dataset,
+                        reference,
+                        comparison,
+                    )
+                    self.welch_test_result = calculate_welch_tests(
+                        dataset,
+                        reference,
+                        comparison,
+                    )
+                    self._populate_foldchange_table()
+                else:
+                    self.fold_change_result = None
+                    self.welch_test_result = None
+                    self._clear_foldchange_table("Defina un contraste directo")
         else:
             self.descriptive_result = None
             self._clear_descriptive_table()
+            self.fold_change_result = None
+            self.welch_test_result = None
+            self._clear_foldchange_table()
         self.results_tabs.setCurrentIndex(0)
         self._update_summary()
         if self.validation_report.is_valid:
@@ -522,8 +579,58 @@ class MainWindow(QMainWindow):
     def _invalidate_validation(self) -> None:
         self.validation_report = None
         self.descriptive_result = None
+        self.fold_change_result = None
+        self.welch_test_result = None
         if hasattr(self, "descriptive_table"):
             self._clear_descriptive_table()
+        if hasattr(self, "foldchange_table"):
+            self._clear_foldchange_table()
+
+    def _populate_foldchange_table(self) -> None:
+        result = self.fold_change_result
+        test_result = self.welch_test_result
+        if result is None or test_result is None:
+            self._clear_foldchange_table()
+            return
+        self.foldchange_contrast_label.setText(
+            f"Welch bilateral · {result.comparison_class} / {result.reference_class}"
+        )
+        tests_by_variable = test_result.by_variable_id()
+        self.foldchange_table.setRowCount(len(result.entries))
+        for row, entry in enumerate(result.entries):
+            test = tests_by_variable[entry.variable_id]
+            variable_item = QTableWidgetItem(entry.variable_name)
+            fold_change = (
+                self._format_number(entry.fold_change)
+                if entry.fold_change is not None
+                else "NA"
+            )
+            fold_change_item = QTableWidgetItem(fold_change)
+            fold_change_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            p_value_item = QTableWidgetItem(self._format_p_value(test.p_value))
+            p_value_item.setTextAlignment(Qt.AlignCenter)
+            observations = [
+                message
+                for message in (entry.observation, test.observation)
+                if message
+            ]
+            self.foldchange_table.setItem(row, 0, variable_item)
+            self.foldchange_table.setItem(row, 1, fold_change_item)
+            self.foldchange_table.setItem(row, 2, p_value_item)
+            self.foldchange_table.setItem(
+                row,
+                3,
+                QTableWidgetItem("; ".join(observations)),
+            )
+        self.foldchange_status_label.hide()
+        self.foldchange_table.show()
+
+    def _clear_foldchange_table(self, message: str = "Sin resultados") -> None:
+        self.foldchange_table.setRowCount(0)
+        self.foldchange_table.hide()
+        self.foldchange_contrast_label.setText("Sin contraste")
+        self.foldchange_status_label.setText(message)
+        self.foldchange_status_label.show()
 
     def _populate_descriptive_table(self) -> None:
         result = self.descriptive_result
@@ -533,6 +640,7 @@ class MainWindow(QMainWindow):
         self.table_variable_combo.blockSignals(True)
         try:
             self.table_variable_combo.clear()
+            self.table_variable_combo.addItem("Todo", self.ALL_VARIABLES)
             for variable_id, variable_name in zip(
                 result.variable_ids,
                 result.variable_names,
@@ -573,19 +681,23 @@ class MainWindow(QMainWindow):
         variable_id = self.table_variable_combo.currentData()
         if result is None or variable_id is None:
             return
-        summaries = result.for_variable(str(variable_id))
+        show_all = variable_id == self.ALL_VARIABLES
+        summaries = (
+            result.summaries
+            if show_all
+            else result.for_variable(str(variable_id))
+        )
+        self._configure_descriptive_columns(show_all=show_all)
         self.descriptive_table.setRowCount(len(summaries))
         for row, summary in enumerate(summaries):
             class_item = QTableWidgetItem(summary.class_name)
             n_item = QTableWidgetItem(str(summary.n))
             n_item.setTextAlignment(Qt.AlignCenter)
-            deviation = (
-                self._format_number(summary.standard_deviation)
-                if summary.standard_deviation is not None
-                else "—"
-            )
             value_item = QTableWidgetItem(
-                f"{self._format_number(summary.mean)} ± {deviation}"
+                format_mean_standard_deviation(
+                    summary.mean,
+                    summary.standard_deviation,
+                )
             )
             value_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             observation = (
@@ -593,13 +705,46 @@ class MainWindow(QMainWindow):
                 if summary.standard_deviation is None
                 else ""
             )
-            self.descriptive_table.setItem(row, 0, class_item)
-            self.descriptive_table.setItem(row, 1, n_item)
-            self.descriptive_table.setItem(row, 2, value_item)
-            self.descriptive_table.setItem(row, 3, QTableWidgetItem(observation))
+            offset = 1 if show_all else 0
+            if show_all:
+                self.descriptive_table.setItem(
+                    row,
+                    0,
+                    QTableWidgetItem(summary.variable_name),
+                )
+            self.descriptive_table.setItem(row, offset, class_item)
+            self.descriptive_table.setItem(row, offset + 1, n_item)
+            self.descriptive_table.setItem(row, offset + 2, value_item)
+            self.descriptive_table.setItem(
+                row,
+                offset + 3,
+                QTableWidgetItem(observation),
+            )
+
+    def _configure_descriptive_columns(self, *, show_all: bool) -> None:
+        if show_all:
+            labels = ["Variable", "Clase", "n", "Media ± DE", "Observación"]
+        else:
+            labels = ["Clase", "n", "Media ± DE", "Observación"]
+        self.descriptive_table.setColumnCount(len(labels))
+        self.descriptive_table.setHorizontalHeaderLabels(labels)
+        header = self.descriptive_table.horizontalHeader()
+        for column in range(len(labels)):
+            header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        if show_all:
+            header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(len(labels) - 1, QHeaderView.Stretch)
 
     @staticmethod
     def _format_number(value: float) -> str:
+        return f"{value:.3f}"
+
+    @staticmethod
+    def _format_p_value(value: float | None) -> str:
+        if value is None:
+            return "NA"
+        if value < 0.001:
+            return "<0.001"
         return f"{value:.3f}"
 
     def _update_actions(self) -> None:
@@ -679,7 +824,6 @@ class MainWindow(QMainWindow):
         self._invalidate_validation()
         for page, text in (
             (self.heatmap_page, "Sin heatmap"),
-            (self.foldchange_page, "Sin resultados"),
             (self.boxplot_page, "Sin boxplots"),
             (self.tables_page, "Sin tablas"),
         ):
