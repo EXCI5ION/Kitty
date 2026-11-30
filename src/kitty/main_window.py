@@ -40,6 +40,10 @@ from PySide6.QtWidgets import (
 from kitty import __version__
 from kitty.descriptive import DescriptiveResult, calculate_descriptive
 from kitty.fold_change import FoldChangeResult, calculate_fold_changes
+from kitty.independent_t_test import (
+    IndependentTTestResult,
+    calculate_independent_t_tests,
+)
 from kitty.import_dialog import MatrixSetupDialog
 from kitty.matrix_io import (
     MatrixImportError,
@@ -47,9 +51,10 @@ from kitty.matrix_io import (
     prepare_matrix,
 )
 from kitty.number_format import format_mean_standard_deviation
+from kitty.omnibus import OmnibusResult, calculate_omnibus_tests
+from kitty.posthoc import PostHocResult, calculate_posthoc
 from kitty.project import ProjectState
 from kitty.validation import ValidationReport, validate_project
-from kitty.welch_test import WelchTestResult, calculate_welch_tests
 from kitty.widgets import EditableMetadataTable
 
 
@@ -58,6 +63,8 @@ class ContrastDialog(QDialog):
         self,
         classes: list[str],
         current: tuple[str, str] | None,
+        test_type: str,
+        alternative: str,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -75,6 +82,19 @@ class ContrastDialog(QDialog):
             self.comparison.setCurrentIndex(1)
         form.addRow("Referencia", self.reference)
         form.addRow("Comparación", self.comparison)
+        self.test_type = QComboBox()
+        self.test_type.addItem("Welch (varianzas desiguales)", "welch")
+        self.test_type.addItem("Student (varianzas iguales)", "student")
+        self.test_type.setCurrentIndex(max(0, self.test_type.findData(test_type)))
+        form.addRow("Prueba t", self.test_type)
+        self.alternative = QComboBox()
+        self.alternative.addItem("Bilateral", "two-sided")
+        self.alternative.addItem("Comparación > referencia", "comparison-greater")
+        self.alternative.addItem("Comparación < referencia", "comparison-less")
+        self.alternative.setCurrentIndex(
+            max(0, self.alternative.findData(alternative))
+        )
+        form.addRow("Cola", self.alternative)
         layout.addLayout(form)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._accept_if_valid)
@@ -87,8 +107,13 @@ class ContrastDialog(QDialog):
             return
         self.accept()
 
-    def result_pair(self) -> tuple[str, str]:
-        return self.reference.currentText(), self.comparison.currentText()
+    def result_config(self) -> tuple[str, str, str, str]:
+        return (
+            self.reference.currentText(),
+            self.comparison.currentText(),
+            str(self.test_type.currentData()),
+            str(self.alternative.currentData()),
+        )
 
 
 class MainWindow(QMainWindow):
@@ -101,8 +126,12 @@ class MainWindow(QMainWindow):
         self.validation_report: ValidationReport | None = None
         self.descriptive_result: DescriptiveResult | None = None
         self.fold_change_result: FoldChangeResult | None = None
-        self.welch_test_result: WelchTestResult | None = None
+        self.independent_test_result: IndependentTTestResult | None = None
+        self.omnibus_result: OmnibusResult | None = None
+        self.posthoc_result: PostHocResult | None = None
         self.direct_contrast: tuple[str, str] | None = None
+        self.direct_test_type = "welch"
+        self.direct_alternative = "two-sided"
         self._loading = False
         self.undo_stack = QUndoStack(self)
         application = QApplication.instance()
@@ -170,9 +199,8 @@ class MainWindow(QMainWindow):
         self.posthoc = QComboBox()
         self.posthoc.addItem("Tukey HSD", "tukey")
         self.posthoc.addItem("Games–Howell", "games_howell")
-        self.posthoc.addItem("Dunn", "dunn")
         self.posthoc.currentIndexChanged.connect(
-            lambda _index: self._update_summary()
+            lambda _index: self._posthoc_changed()
         )
         posthoc_row.addWidget(self.posthoc, 1)
         controls_layout.addLayout(posthoc_row)
@@ -334,10 +362,8 @@ class MainWindow(QMainWindow):
         edit_menu.addSeparator()
         self.table_action = QAction("Tabla…", self)
         self.table_action.triggered.connect(self.edit_table)
-        self.transpose_action = QAction("Trasponer…", self)
-        self.transpose_action.triggered.connect(
-            lambda: self.edit_table(transpose_on_open=True)
-        )
+        self.transpose_action = QAction("Trasponer", self)
+        self.transpose_action.triggered.connect(self.transpose_matrix)
         edit_menu.addAction(self.table_action)
         edit_menu.addAction(self.transpose_action)
 
@@ -423,7 +449,7 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
-    def edit_table(self, *, transpose_on_open: bool = False) -> None:
+    def edit_table(self) -> None:
         if self.project is None:
             return
         dialog = MatrixSetupDialog(
@@ -431,8 +457,6 @@ class MainWindow(QMainWindow):
             current=self.project,
             parent=self,
         )
-        if transpose_on_open:
-            dialog.toggle_transpose()
         if dialog.exec() != QDialog.Accepted or dialog.result_state is None:
             return
         self.project = dialog.result_state
@@ -441,6 +465,33 @@ class MainWindow(QMainWindow):
         self._update_summary()
         self._update_actions()
         self.statusBar().showMessage("Tabla actualizada")
+
+    def transpose_matrix(self) -> None:
+        if self.project is None:
+            return
+        current = self.project.matrix
+        source = current.source
+        transposed = not current.transposed
+        try:
+            prepared = prepare_matrix(
+                source,
+                transposed=transposed,
+                header_row=current.identifier_column,
+                identifier_column=current.header_row,
+                last_sample_row=current.last_variable_column,
+                last_variable_column=current.last_sample_row,
+            )
+        except MatrixImportError as error:
+            QMessageBox.critical(self, "Trasponer", str(error))
+            return
+        self.project = ProjectState.from_prepared(prepared)
+        self.direct_contrast = None
+        self.contrast_label.setText("Sin definir")
+        self._clear_results()
+        self._populate_samples()
+        self._update_summary()
+        self._update_actions()
+        self.statusBar().showMessage("Matriz traspuesta")
 
     def _populate_samples(self) -> None:
         if self.project is None:
@@ -513,7 +564,7 @@ class MainWindow(QMainWindow):
             self.direct_contrast = None
             self.contrast_label.setText("Sin definir")
             self.fold_change_result = None
-            self.welch_test_result = None
+            self.independent_test_result = None
             self._clear_foldchange_table()
         self._update_actions()
 
@@ -524,14 +575,23 @@ class MainWindow(QMainWindow):
         if len(classes) < 2:
             QMessageBox.information(self, "Contraste", "Asigne al menos dos clases.")
             return
-        dialog = ContrastDialog(classes, self.direct_contrast, self)
+        dialog = ContrastDialog(
+            classes,
+            self.direct_contrast,
+            self.direct_test_type,
+            self.direct_alternative,
+            self,
+        )
         if dialog.exec() != QDialog.Accepted:
             return
-        self.direct_contrast = dialog.result_pair()
+        reference, comparison, test_type, alternative = dialog.result_config()
+        self.direct_contrast = (reference, comparison)
+        self.direct_test_type = test_type
+        self.direct_alternative = alternative
         reference, comparison = self.direct_contrast
         self.contrast_label.setText(f"{comparison} / {reference}")
         self.fold_change_result = None
-        self.welch_test_result = None
+        self.independent_test_result = None
         self._clear_foldchange_table("Ejecute para calcular el contraste")
         self.foldchange_contrast_label.setText(f"{comparison} / {reference}")
         self._update_summary()
@@ -546,6 +606,13 @@ class MainWindow(QMainWindow):
             if dataset is not None:
                 self.descriptive_result = calculate_descriptive(dataset)
                 self._populate_descriptive_table()
+                if self.multiple_comparison.isChecked():
+                    self.omnibus_result = calculate_omnibus_tests(dataset)
+                    self.posthoc_result = calculate_posthoc(
+                        dataset,
+                        self.omnibus_result,
+                        method=str(self.posthoc.currentData()),
+                    )
                 if self.direct_contrast is not None:
                     reference, comparison = self.direct_contrast
                     self.fold_change_result = calculate_fold_changes(
@@ -553,21 +620,25 @@ class MainWindow(QMainWindow):
                         reference,
                         comparison,
                     )
-                    self.welch_test_result = calculate_welch_tests(
+                    self.independent_test_result = calculate_independent_t_tests(
                         dataset,
                         reference,
                         comparison,
+                        test_type=self.direct_test_type,
+                        alternative=self.direct_alternative,
                     )
                     self._populate_foldchange_table()
                 else:
                     self.fold_change_result = None
-                    self.welch_test_result = None
+                    self.independent_test_result = None
                     self._clear_foldchange_table("Defina un contraste directo")
         else:
             self.descriptive_result = None
             self._clear_descriptive_table()
             self.fold_change_result = None
-            self.welch_test_result = None
+            self.independent_test_result = None
+            self.omnibus_result = None
+            self.posthoc_result = None
             self._clear_foldchange_table()
         self.results_tabs.setCurrentIndex(0)
         self._update_summary()
@@ -580,20 +651,27 @@ class MainWindow(QMainWindow):
         self.validation_report = None
         self.descriptive_result = None
         self.fold_change_result = None
-        self.welch_test_result = None
+        self.independent_test_result = None
+        self.omnibus_result = None
+        self.posthoc_result = None
         if hasattr(self, "descriptive_table"):
             self._clear_descriptive_table()
         if hasattr(self, "foldchange_table"):
             self._clear_foldchange_table()
 
+    def _posthoc_changed(self) -> None:
+        self.posthoc_result = None
+        self._update_summary()
+
     def _populate_foldchange_table(self) -> None:
         result = self.fold_change_result
-        test_result = self.welch_test_result
+        test_result = self.independent_test_result
         if result is None or test_result is None:
             self._clear_foldchange_table()
             return
         self.foldchange_contrast_label.setText(
-            f"Welch bilateral · {result.comparison_class} / {result.reference_class}"
+            f"{self._direct_test_description()} · "
+            f"{result.comparison_class} / {result.reference_class}"
         )
         tests_by_variable = test_result.by_variable_id()
         self.foldchange_table.setRowCount(len(result.entries))
@@ -770,16 +848,13 @@ class MainWindow(QMainWindow):
         ) or "Sin clases asignadas"
         contrast = (
             f"{html.escape(self.direct_contrast[1])} / "
-            f"{html.escape(self.direct_contrast[0])}"
+            f"{html.escape(self.direct_contrast[0])} · "
+            f"{html.escape(self._direct_test_description())}"
             if self.direct_contrast
             else "Sin definir"
         )
         orientation = "traspuesta" if matrix.transposed else "original"
-        multiple = (
-            f"Activada · {html.escape(self.posthoc.currentText())}"
-            if self.multiple_comparison.isChecked()
-            else "Desactivada"
-        )
+        multiple = self._multiple_comparison_summary_html()
         validation = self._validation_summary_html()
         self.summary_label.setText(
             f"<h2>{html.escape(matrix.source.path.name)}</h2>"
@@ -789,8 +864,80 @@ class MainWindow(QMainWindow):
             f"orientación {orientation}</p>"
             f"<p><b>Clases</b><br>{html.escape(class_text)}</p>"
             f"<p><b>Contraste</b><br>{contrast}</p>"
-            f"<p><b>Comparación múltiple</b><br>{multiple}</p>"
+            f"{multiple}"
             f"{validation}"
+        )
+
+    def _direct_test_description(self) -> str:
+        test_name = "Welch" if self.direct_test_type == "welch" else "Student"
+        alternative = {
+            "two-sided": "bilateral",
+            "comparison-greater": "comparación > referencia",
+            "comparison-less": "comparación < referencia",
+        }[self.direct_alternative]
+        return f"{test_name} {alternative}"
+
+    def _multiple_comparison_summary_html(self) -> str:
+        enabled = self.multiple_comparison.isChecked()
+        selected_posthoc = html.escape(self.posthoc.currentText())
+        result = self.omnibus_result
+        if result is None:
+            state = (
+                f"Activada · {selected_posthoc} · pendiente de ejecutar"
+                if enabled
+                else "Desactivada · sin resultados previos"
+            )
+            return f"<p><b>Comparación múltiple</b><br>{state}</p>"
+
+        tukey = sum(
+            entry.posthoc_recommendation == "tukey" for entry in result.entries
+        )
+        games_howell = sum(
+            entry.posthoc_recommendation == "games_howell"
+            for entry in result.entries
+        )
+        undefined = sum(entry.p_value is None for entry in result.entries)
+        significant = sum(
+            entry.p_value is not None and entry.p_value < result.alpha
+            for entry in result.entries
+        )
+        state = (
+            f"Activada · {selected_posthoc}"
+            if enabled
+            else "Desactivada para esta ejecución · resultado anterior conservado"
+        )
+        posthoc_details = "Post hoc pendiente de ejecutar"
+        if self.posthoc_result is not None:
+            executed = sum(
+                variable.method is not None
+                for variable in self.posthoc_result.variables
+            )
+            mismatches = sum(
+                variable.method is not None
+                and variable.method_matches_diagnostic is False
+                for variable in self.posthoc_result.variables
+            )
+            pair_count = sum(
+                len(variable.comparisons)
+                for variable in self.posthoc_result.variables
+            )
+            significant_pairs = sum(
+                comparison.significant
+                for variable in self.posthoc_result.variables
+                for comparison in variable.comparisons
+            )
+            posthoc_details = (
+                f"Post hoc: {executed} variables · {pair_count} pares · "
+                f"{significant_pairs} diferencias significativas · "
+                f"{mismatches} advertencias de adecuación"
+            )
+        return (
+            f"<p><b>Comparación múltiple</b><br>{state}<br>"
+            f"{len(result.entries)} variables · "
+            f"{significant} con p global &lt; {result.alpha:g}<br>"
+            f"Diagnóstico: {tukey} compatibles con Tukey · "
+            f"{games_howell} sugieren Games–Howell · "
+            f"{undefined} no calculables<br>{posthoc_details}</p>"
         )
 
     def _validation_summary_html(self) -> str:

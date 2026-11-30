@@ -11,8 +11,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QHeaderView
 
 from kitty.import_dialog import MatrixSetupDialog
-from kitty.main_window import MainWindow
-from kitty.matrix_io import load_matrix
+from kitty.main_window import ContrastDialog, MainWindow
+from kitty.matrix_io import load_matrix, prepare_matrix
+from kitty.project import ProjectState
 from kitty.widgets import MatrixPreviewModel
 
 
@@ -64,6 +65,27 @@ def test_planned_menus_are_present(application: QApplication) -> None:
     ]
 
     window.close()
+
+
+def test_contrast_dialog_exposes_independent_test_type_and_tail(
+    application: QApplication,
+) -> None:
+    dialog = ContrastDialog(
+        ["Control", "Tratado"],
+        ("Control", "Tratado"),
+        "student",
+        "comparison-greater",
+    )
+
+    assert dialog.test_type.currentData() == "student"
+    assert dialog.alternative.currentData() == "comparison-greater"
+    assert dialog.result_config() == (
+        "Control",
+        "Tratado",
+        "student",
+        "comparison-greater",
+    )
+    dialog.close()
 
 
 def test_matrix_dialog_prepares_and_applies_selection(
@@ -118,6 +140,85 @@ def test_loading_uses_default_region_without_opening_setup_dialog(
     assert window.project is not None
     assert window.sample_table.rowCount() == 2
     assert [sample.display_name for sample in window.project.samples] == ["S1", "S2"]
+    window.close()
+
+
+def test_transpose_action_applies_immediately_without_dialog(
+    application: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "variables_by_rows.csv"
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        csv.writer(stream).writerows(
+            [
+                ["Variable", "S1", "S2"],
+                ["A", "1", "3"],
+                ["B", "2", "4"],
+            ]
+        )
+    window = MainWindow()
+    source = load_matrix(path)
+    monkeypatch.setattr(window, "_choose_source", lambda: source)
+    monkeypatch.setattr(
+        MatrixSetupDialog,
+        "exec",
+        lambda _dialog: pytest.fail("Trasponer no debe abrir el diálogo de tabla"),
+    )
+    window.load_project_matrix()
+
+    window.transpose_action.trigger()
+
+    assert window.transpose_action.text() == "Trasponer"
+    assert window.project is not None
+    assert window.project.matrix.transposed is True
+    assert [sample.display_name for sample in window.project.samples] == ["S1", "S2"]
+    assert [variable.display_name for variable in window.project.variables] == ["A", "B"]
+    assert window.project.matrix.values == (("1", "2"), ("3", "4"))
+
+    window.transpose_action.trigger()
+    assert window.project.matrix.transposed is False
+    window.close()
+
+
+def test_direct_transpose_preserves_selected_matrix_region(
+    application: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "bounded.csv"
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        csv.writer(stream).writerows(
+            [
+                ["Nota", "", "", ""],
+                ["Muestra", "A", "B", "Media"],
+                ["S1", "1", "2", "1.5"],
+                ["S2", "3", "4", "3.5"],
+                ["Media", "2", "3", "2.5"],
+            ]
+        )
+    source = load_matrix(path)
+    prepared = prepare_matrix(
+        source,
+        transposed=False,
+        header_row=2,
+        identifier_column=1,
+        last_sample_row=4,
+        last_variable_column=3,
+    )
+    window = MainWindow()
+    window.project = ProjectState.from_prepared(prepared)
+    window._populate_samples()
+    window._update_actions()
+
+    window.transpose_matrix()
+
+    assert window.project is not None
+    assert [sample.display_name for sample in window.project.samples] == ["A", "B"]
+    assert [variable.display_name for variable in window.project.variables] == [
+        "S1",
+        "S2",
+    ]
+    assert window.project.matrix.values == (("1", "3"), ("2", "4"))
     window.close()
 
 
@@ -212,11 +313,21 @@ def test_execute_validates_data_and_updates_summary(
     assert window.descriptive_table.columnCount() == 4
     assert window.descriptive_table.item(0, 0).text() == "Control"
     assert window.fold_change_result is not None
-    assert window.welch_test_result is not None
+    assert window.independent_test_result is not None
+    assert window.omnibus_result is not None
+    assert window.posthoc_result is not None
     assert window.foldchange_contrast_label.text() == (
         "Welch bilateral · Tratado / Control"
     )
     assert window.foldchange_table.rowCount() == 2
     assert window.foldchange_table.item(0, 1).text() == "5.000"
     assert window.foldchange_table.item(0, 2).text() == "0.106"
+    assert "2 compatibles con Tukey" in window.summary_label.text()
+    previous_omnibus = window.omnibus_result
+    previous_posthoc = window.posthoc_result
+    window.multiple_comparison.setChecked(False)
+    window.execute_analysis()
+    assert window.omnibus_result is previous_omnibus
+    assert window.posthoc_result is previous_posthoc
+    assert "resultado anterior conservado" in window.summary_label.text()
     window.close()
